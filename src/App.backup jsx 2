@@ -1,0 +1,1080 @@
+import { useEffect, useMemo, useState } from "react";
+
+/**
+ * TRADEPHIC V1 — Discipline-first Trading Journal (single-file App.jsx)
+ *
+ * DISCIPLINE RULES (V1)
+ * 1) You cannot create a session for a date if the previous day is not closed.
+ * 2) You cannot add trades if the session is closed or missing.
+ * 3) Once a trade result is set (WIN/LOSS/BE), it is LOCKED (cannot edit/delete).
+ */
+
+const APP_KEY = "tradephic_v1_storage";
+
+const DEFAULT_STORE = {
+  sessionsByDate: {}, // { "YYYY-MM-DD": { id, dateISO, isClosed, createdAt, closedAt } }
+  tradesBySessionId: {}, // { [sessionId]: [trade, trade...] }
+  ideas: [], // [{ id, text, createdAt }]
+};
+
+function safeParseJSON(raw) {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function loadState() {
+  const raw = localStorage.getItem(APP_KEY);
+  if (!raw) return DEFAULT_STORE;
+  const parsed = safeParseJSON(raw);
+  if (!parsed || typeof parsed !== "object") return DEFAULT_STORE;
+
+  return {
+    ...DEFAULT_STORE,
+    ...parsed,
+    sessionsByDate: parsed.sessionsByDate || {},
+    tradesBySessionId: parsed.tradesBySessionId || {},
+    ideas: parsed.ideas || [],
+  };
+}
+
+function saveState(state) {
+  localStorage.setItem(APP_KEY, JSON.stringify(state));
+}
+
+// YYYY-MM-DD in local time (NOT UTC)
+function isoTodayLocal() {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+// YYYY-MM-DD -> Date (local)
+function isoToLocalDate(iso) {
+  return new Date(`${iso}T00:00:00`);
+}
+
+// Date -> YYYY-MM-DD (local)
+function localDateToISO(d) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function addDaysISO(iso, delta) {
+  const d = isoToLocalDate(iso);
+  d.setDate(d.getDate() + delta);
+  return localDateToISO(d);
+}
+
+// Given YYYY-MM-DD, return YYYY-MM-DD for Monday of that week (local)
+function startOfWeekISO(isoDate) {
+  const d = isoToLocalDate(isoDate);
+  const dow = d.getDay(); // 0 Sun..6 Sat
+  const diff = (dow === 0 ? -6 : 1) - dow; // shift to Monday
+  d.setDate(d.getDate() + diff);
+  return localDateToISO(d);
+}
+
+function monthKey(isoDate) {
+  return isoDate.slice(0, 7); // YYYY-MM
+}
+
+function monthLabelFromKey(key) {
+  const [y, m] = key.split("-").map(Number);
+  const name = new Date(y, m - 1, 1).toLocaleString(undefined, { month: "long" });
+  return `${name} ${y}`;
+}
+
+function weekLabelFromStartISO(weekStartISO) {
+  const start = isoToLocalDate(weekStartISO);
+  const end = new Date(start);
+  end.setDate(end.getDate() + 6);
+
+  const fmt = (x) =>
+    `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, "0")}-${String(x.getDate()).padStart(2, "0")}`;
+
+  return `${fmt(start)} → ${fmt(end)}`;
+}
+
+function makeId(prefix = "id") {
+  // Stable enough for local-only
+  return `${prefix}_${Date.now()}_${Math.random().toString(16).slice(2)}`;
+}
+
+function Modal({ title, children, onClose, actions }) {
+  return (
+    <div style={styles.modalBackdrop} onMouseDown={onClose}>
+      <div style={styles.modal} onMouseDown={(e) => e.stopPropagation()}>
+        <div style={styles.modalHeader}>
+          <div style={styles.modalTitle}>{title}</div>
+        </div>
+        <div style={styles.modalBody}>{children}</div>
+        <div style={styles.modalActions}>
+          {actions}
+          <button style={styles.btn} onClick={onClose}>
+            Close
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export default function App() {
+  const [store, setStore] = useState(loadState);
+  const [tab, setTab] = useState("Today"); // Today | Idea Dump | History
+  const [activeDate, setActiveDate] = useState(isoTodayLocal());
+
+  // Modal state
+  const [modal, setModal] = useState(null); // { title, body, actions }
+
+  // Persist to localStorage
+  useEffect(() => {
+    saveState(store);
+  }, [store]);
+
+  // Derived labels for sidebar (based on activeDate)
+  const derived = useMemo(() => {
+    const mk = monthKey(activeDate);
+    const wk = startOfWeekISO(activeDate);
+    return {
+      monthKey: mk,
+      monthLabel: monthLabelFromKey(mk),
+      weekStart: wk,
+      weekLabel: weekLabelFromStartISO(wk),
+    };
+  }, [activeDate]);
+
+  // Session/trades for activeDate (NOT necessarily today)
+  const activeSession = store.sessionsByDate[activeDate] || null;
+  const activeTrades = useMemo(() => {
+    if (!activeSession) return [];
+    return store.tradesBySessionId[activeSession.id] || [];
+  }, [activeSession, store]);
+
+  // Helper: open a day (used by History click)
+  function openDay(dateISO) {
+    setActiveDate(dateISO);
+    setTab("Today");
+  }
+
+  function openModal(title, body, actions = null) {
+    setModal({ title, body, actions });
+  }
+
+  function closeModal() {
+    setModal(null);
+  }
+
+  // DISCIPLINE: previous day must be closed before creating a session for dateISO
+  function canCreateSessionFor(dateISO) {
+    const prev = addDaysISO(dateISO, -1);
+    const prevSession = store.sessionsByDate[prev];
+    // If there was a prev session and it is not closed -> block
+    if (prevSession && !prevSession.isClosed) {
+      return { ok: false, reason: `You must close yesterday (${prev}) before creating ${dateISO}.` };
+    }
+    return { ok: true, reason: "" };
+  }
+
+  function createSession(dateISO) {
+    if (store.sessionsByDate[dateISO]) {
+      openModal("Session exists", <p style={{ marginTop: 0 }}>A session already exists for {dateISO}.</p>);
+      return;
+    }
+
+    const gate = canCreateSessionFor(dateISO);
+    if (!gate.ok) {
+      openModal(
+        "Discipline Block",
+        <div>
+          <p style={{ marginTop: 0 }}>{gate.reason}</p>
+          <div style={styles.callout}>
+            <div style={styles.calloutTitle}>Rule #1</div>
+            <div style={styles.calloutText}>
+              You can’t open a new day until the previous day is closed. No loopholes.
+            </div>
+          </div>
+        </div>
+      );
+      return;
+    }
+
+    const sessionId = makeId("session");
+    const newSession = {
+      id: sessionId,
+      dateISO,
+      isClosed: false,
+      createdAt: Date.now(),
+      closedAt: null,
+    };
+
+    setStore((s) => ({
+      ...s,
+      sessionsByDate: {
+        ...s.sessionsByDate,
+        [dateISO]: newSession,
+      },
+      tradesBySessionId: {
+        ...s.tradesBySessionId,
+        [sessionId]: [],
+      },
+    }));
+  }
+
+  function closeSession(dateISO) {
+    const sess = store.sessionsByDate[dateISO];
+    if (!sess) {
+      openModal("No session", <p style={{ marginTop: 0 }}>No session exists for {dateISO}.</p>);
+      return;
+    }
+    if (sess.isClosed) {
+      openModal("Already closed", <p style={{ marginTop: 0 }}>That session is already closed.</p>);
+      return;
+    }
+
+    openModal(
+      "Close session (irreversible)",
+      <div>
+        <p style={{ marginTop: 0 }}>
+          Closing a session is a discipline action. After closing:
+        </p>
+        <ul style={{ marginTop: 8 }}>
+          <li>You cannot add new trades to that day.</li>
+          <li>You can still set results for existing trades.</li>
+        </ul>
+        <p>
+          Close session for <b>{dateISO}</b>?
+        </p>
+      </div>,
+      <button
+        style={styles.btnDanger}
+        onClick={() => {
+          setStore((s) => ({
+            ...s,
+            sessionsByDate: {
+              ...s.sessionsByDate,
+              [dateISO]: {
+                ...s.sessionsByDate[dateISO],
+                isClosed: true,
+                closedAt: Date.now(),
+              },
+            },
+          }));
+          closeModal();
+        }}
+      >
+        Confirm Close
+      </button>
+    );
+  }
+
+  // Trade form (friction enforced)
+  const [form, setForm] = useState({
+    symbol: "",
+    side: "Long",
+    entry: "",
+    sl: "",
+    tp: "",
+    size: "",
+    notes: "",
+  });
+
+  function updateForm(k, v) {
+    setForm((f) => ({ ...f, [k]: v }));
+  }
+
+  function resetForm() {
+    setForm({
+      symbol: "",
+      side: "Long",
+      entry: "",
+      sl: "",
+      tp: "",
+      size: "",
+      notes: "",
+    });
+  }
+
+  function canAddTrade() {
+    if (!activeSession) return { ok: false, reason: "Create a session first." };
+    if (activeSession.isClosed) return { ok: false, reason: "Session is closed. You cannot add trades." };
+    if (!form.symbol.trim()) return { ok: false, reason: "Symbol is required." };
+    if (!form.entry || isNaN(Number(form.entry))) return { ok: false, reason: "Entry must be a number." };
+    if (!form.sl || isNaN(Number(form.sl))) return { ok: false, reason: "SL must be a number." };
+    if (!form.tp || isNaN(Number(form.tp))) return { ok: false, reason: "TP must be a number." };
+    if (!form.size || isNaN(Number(form.size))) return { ok: false, reason: "Size must be a number." };
+    // Friction: require a plan note
+    if (form.notes.trim().length < 10) return { ok: false, reason: "Notes required (minimum 10 chars). State the plan/rule." };
+    return { ok: true, reason: "" };
+  }
+
+  function addTrade() {
+    const gate = canAddTrade();
+    if (!gate.ok) {
+      openModal("Cannot add trade", <p style={{ marginTop: 0 }}>{gate.reason}</p>);
+      return;
+    }
+
+    const t = {
+      id: makeId("trade"),
+      createdAt: Date.now(),
+      symbol: form.symbol.trim().toUpperCase(),
+      side: form.side,
+      entry: Number(form.entry),
+      sl: Number(form.sl),
+      tp: Number(form.tp),
+      size: Number(form.size),
+      notes: form.notes.trim(),
+      result: null, // "WIN" | "LOSS" | "BE"
+      resultLockedAt: null,
+    };
+
+    setStore((s) => ({
+      ...s,
+      tradesBySessionId: {
+        ...s.tradesBySessionId,
+        [activeSession.id]: [t, ...(s.tradesBySessionId[activeSession.id] || [])],
+      },
+    }));
+
+    resetForm();
+  }
+
+  function setTradeResult(tradeId, result) {
+    if (!activeSession) return;
+
+    setStore((s) => {
+      const list = s.tradesBySessionId[activeSession.id] || [];
+      const next = list.map((t) => {
+        if (t.id !== tradeId) return t;
+        if (t.result) return t; // LOCKED once set
+        return { ...t, result, resultLockedAt: Date.now() };
+      });
+
+      return {
+        ...s,
+        tradesBySessionId: {
+          ...s.tradesBySessionId,
+          [activeSession.id]: next,
+        },
+      };
+    });
+  }
+
+  // History model: Month -> WeekStart -> [dateISO...]
+  const historyModel = useMemo(() => {
+    const dates = Object.keys(store.sessionsByDate || {}).sort((a, b) => (a < b ? 1 : -1)); // newest first
+    const byMonth = {};
+    for (const dateISO of dates) {
+      const mk = monthKey(dateISO);
+      const wk = startOfWeekISO(dateISO);
+      if (!byMonth[mk]) byMonth[mk] = {};
+      if (!byMonth[mk][wk]) byMonth[mk][wk] = [];
+      byMonth[mk][wk].push(dateISO);
+    }
+    // Sort day arrays newest first within the week
+    for (const mk of Object.keys(byMonth)) {
+      for (const wk of Object.keys(byMonth[mk])) {
+        byMonth[mk][wk].sort((a, b) => (a < b ? 1 : -1));
+      }
+    }
+
+    const monthKeys = Object.keys(byMonth).sort((a, b) => (a < b ? 1 : -1));
+    return { byMonth, monthKeys };
+  }, [store.sessionsByDate, store.tradesBySessionId]);
+
+  // Sidebar state summary
+  const sidebarStatus = useMemo(() => {
+    const isRunning = true;
+    return { isRunning };
+  }, []);
+
+  const showCreateForActiveDate = !activeSession;
+  const sessionBadge = activeSession ? (activeSession.isClosed ? "Closed" : "Open") : "None";
+
+  return (
+    <div style={styles.page}>
+      <div style={styles.topBar}>
+        <div style={styles.brand}>Tradephic V1</div>
+        <div style={styles.tabs}>
+          <button
+            style={tab === "Today" ? styles.tabActive : styles.tab}
+            onClick={() => setTab("Today")}
+          >
+            Today
+          </button>
+          <button
+            style={tab === "Idea Dump" ? styles.tabActive : styles.tab}
+            onClick={() => setTab("Idea Dump")}
+          >
+            Idea Dump
+          </button>
+          <button
+            style={tab === "History" ? styles.tabActive : styles.tab}
+            onClick={() => setTab("History")}
+          >
+            History
+          </button>
+        </div>
+      </div>
+
+      <div style={styles.layout}>
+        {/* LEFT SIDEBAR */}
+        <div style={styles.sidebar}>
+          <div style={styles.card}>
+            <div style={styles.cardTitle}>Status</div>
+
+            <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 10 }}>
+              <div style={styles.badgeOk}>
+                ✅ {sidebarStatus.isRunning ? "App is running" : "Stopped"}
+              </div>
+              {activeSession && (
+                <div style={activeSession.isClosed ? styles.badgeClosed : styles.badgeOpen}>
+                  {activeSession.isClosed ? "Closed" : "Open"}
+                </div>
+              )}
+            </div>
+
+            <div style={styles.hr} />
+
+            <div style={styles.fieldLabel}>Today</div>
+            <div style={styles.monoBig}>{isoTodayLocal()}</div>
+
+            <div style={{ height: 10 }} />
+
+            <div style={styles.fieldLabel}>Active Date</div>
+            <input
+              style={styles.input}
+              type="date"
+              value={activeDate}
+              onChange={(e) => setActiveDate(e.target.value)}
+            />
+
+            <div style={{ height: 10 }} />
+
+            {showCreateForActiveDate ? (
+              <button style={styles.btnPrimary} onClick={() => createSession(activeDate)}>
+                Create Session
+              </button>
+            ) : (
+              <div style={styles.miniText}>
+                Session: <b>{sessionBadge}</b>
+              </div>
+            )}
+
+            <div style={styles.hr} />
+
+            <div style={styles.fieldLabel}>Derived</div>
+            <div style={styles.miniText}>
+              <div>
+                Month: <b>{derived.monthLabel}</b>
+              </div>
+              <div>
+                Week: <b>{derived.weekLabel}</b>
+              </div>
+              <div style={{ marginTop: 6 }}>
+                Current Tab: <b>{tab}</b>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* MAIN */}
+        <div style={styles.main}>
+          {/* TODAY */}
+          {tab === "Today" && (
+            <div style={styles.card}>
+              <div style={styles.rowBetween}>
+                <div>
+                  <div style={styles.cardTitle}>Today — Discipline Log</div>
+                  <div style={styles.miniText}>
+                    Active date: <b>{activeDate}</b>
+                  </div>
+                  <div style={styles.miniText}>
+                    Session: <b>{activeSession ? (activeSession.isClosed ? "Closed" : "Open") : "No session"}</b>
+                  </div>
+                </div>
+
+                {activeSession && !activeSession.isClosed && (
+                  <button style={styles.btnDanger} onClick={() => closeSession(activeDate)}>
+                    Close {activeDate === isoTodayLocal() ? "Today" : "Session"}
+                  </button>
+                )}
+              </div>
+
+              <div style={styles.hr} />
+
+              <div style={styles.sectionTitle}>Log a trade (friction enforced)</div>
+
+              <div style={styles.grid}>
+                <div>
+                  <div style={styles.fieldLabel}>Symbol</div>
+                  <input
+                    style={styles.input}
+                    placeholder="e.g. EURUSD"
+                    value={form.symbol}
+                    onChange={(e) => updateForm("symbol", e.target.value)}
+                    disabled={!activeSession || (activeSession && activeSession.isClosed)}
+                  />
+                </div>
+
+                <div>
+                  <div style={styles.fieldLabel}>Side</div>
+                  <select
+                    style={styles.input}
+                    value={form.side}
+                    onChange={(e) => updateForm("side", e.target.value)}
+                    disabled={!activeSession || (activeSession && activeSession.isClosed)}
+                  >
+                    <option>Long</option>
+                    <option>Short</option>
+                  </select>
+                </div>
+
+                <div>
+                  <div style={styles.fieldLabel}>Entry</div>
+                  <input
+                    style={styles.input}
+                    placeholder="number"
+                    value={form.entry}
+                    onChange={(e) => updateForm("entry", e.target.value)}
+                    disabled={!activeSession || (activeSession && activeSession.isClosed)}
+                  />
+                </div>
+
+                <div>
+                  <div style={styles.fieldLabel}>SL</div>
+                  <input
+                    style={styles.input}
+                    placeholder="number"
+                    value={form.sl}
+                    onChange={(e) => updateForm("sl", e.target.value)}
+                    disabled={!activeSession || (activeSession && activeSession.isClosed)}
+                  />
+                </div>
+
+                <div>
+                  <div style={styles.fieldLabel}>TP</div>
+                  <input
+                    style={styles.input}
+                    placeholder="number"
+                    value={form.tp}
+                    onChange={(e) => updateForm("tp", e.target.value)}
+                    disabled={!activeSession || (activeSession && activeSession.isClosed)}
+                  />
+                </div>
+
+                <div>
+                  <div style={styles.fieldLabel}>Size</div>
+                  <input
+                    style={styles.input}
+                    placeholder="number"
+                    value={form.size}
+                    onChange={(e) => updateForm("size", e.target.value)}
+                    disabled={!activeSession || (activeSession && activeSession.isClosed)}
+                  />
+                </div>
+
+                <div style={{ gridColumn: "1 / -1" }}>
+                  <div style={styles.fieldLabel}>Notes (required)</div>
+                  <textarea
+                    style={styles.textarea}
+                    placeholder="What was your plan? What rule are you following?"
+                    value={form.notes}
+                    onChange={(e) => updateForm("notes", e.target.value)}
+                    disabled={!activeSession || (activeSession && activeSession.isClosed)}
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: "flex", gap: 10, alignItems: "center", marginTop: 12 }}>
+                <button
+                  style={styles.btnPrimary}
+                  onClick={addTrade}
+                  disabled={!activeSession || (activeSession && activeSession.isClosed)}
+                  title={!activeSession ? "Create a session first" : activeSession?.isClosed ? "Session is closed" : ""}
+                >
+                  Add Trade
+                </button>
+
+                {!activeSession && (
+                  <div style={styles.miniText}>No session yet. Click <b>Create Session</b> on the left.</div>
+                )}
+                {activeSession && activeSession.isClosed && (
+                  <div style={styles.miniText}>Session is closed. You can’t add new trades.</div>
+                )}
+              </div>
+
+              <div style={styles.hr} />
+
+              <div style={styles.sectionTitle}>Trades (results lock after set)</div>
+
+              {activeTrades.length === 0 ? (
+                <div style={styles.miniText}>No trades logged for this session.</div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  {activeTrades.map((t) => (
+                    <div key={t.id} style={styles.tradeCard}>
+                      <div style={styles.rowBetween}>
+                        <div style={styles.tradeTitle}>
+                          {t.symbol} • <span style={styles.dim}>{t.side}</span>
+                        </div>
+                        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                          {t.result ? (
+                            <span style={styles.badgeLocked}>
+                              {t.result} (LOCKED)
+                            </span>
+                          ) : (
+                            <span style={styles.badgePending}>No Result</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div style={styles.miniText}>
+                        Entry <b>{t.entry}</b> | SL <b>{t.sl}</b> | TP <b>{t.tp}</b> | Size <b>{t.size}</b>
+                      </div>
+
+                      <div style={styles.tradeNotes}>{t.notes}</div>
+
+                      <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+                        <button
+                          style={t.result ? styles.btnDisabled : styles.btnSmall}
+                          disabled={!!t.result}
+                          onClick={() => setTradeResult(t.id, "WIN")}
+                        >
+                          WIN
+                        </button>
+                        <button
+                          style={t.result ? styles.btnDisabled : styles.btnSmall}
+                          disabled={!!t.result}
+                          onClick={() => setTradeResult(t.id, "LOSS")}
+                        >
+                          LOSS
+                        </button>
+                        <button
+                          style={t.result ? styles.btnDisabled : styles.btnSmall}
+                          disabled={!!t.result}
+                          onClick={() => setTradeResult(t.id, "BE")}
+                        >
+                          BE
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* IDEA DUMP */}
+          {tab === "Idea Dump" && <IdeaDump store={store} setStore={setStore} />}
+
+          {/* HISTORY */}
+          {tab === "History" && (
+            <div style={styles.card}>
+              <div style={styles.cardTitle}>History (Month → Week → Days)</div>
+
+              {historyModel.monthKeys.length === 0 ? (
+                <div style={styles.miniText}>No sessions yet.</div>
+              ) : (
+                historyModel.monthKeys.map((mk) => (
+                  <div key={mk} style={styles.historyBlock}>
+                    <div style={styles.historyMonth}>{monthLabelFromKey(mk)}</div>
+
+                    {Object.keys(historyModel.byMonth[mk])
+                      .sort((a, b) => (a < b ? 1 : -1))
+                      .map((wk) => (
+                        <div key={wk} style={styles.historyWeek}>
+                          <div style={styles.historyWeekLabel}>
+                            Week: <b>{weekLabelFromStartISO(wk)}</b>
+                          </div>
+
+                          <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
+                            {historyModel.byMonth[mk][wk].map((dateISO) => {
+                              const s = store.sessionsByDate[dateISO];
+                              const list = s ? store.tradesBySessionId[s.id] || [] : [];
+                              return (
+                                <div key={dateISO} style={styles.historyDay}>
+                                  <div style={styles.rowBetween}>
+                                    <div style={styles.mono}>{dateISO}</div>
+                                    <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                                      <span style={s.isClosed ? styles.badgeClosed : styles.badgeOpen}>
+                                        {s.isClosed ? "Closed" : "Open"}
+                                      </span>
+
+                                      <button style={styles.btnSmall} onClick={() => openDay(dateISO)}>
+                                        Open
+                                      </button>
+
+                                      {!s.isClosed && (
+                                        <button style={styles.btnSmallDanger} onClick={() => closeSession(dateISO)}>
+                                          Close
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  <div style={styles.miniText}>
+                                    Trades: <b>{list.length}</b>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {modal && (
+        <Modal
+          title={modal.title}
+          onClose={closeModal}
+          actions={modal.actions}
+        >
+          {modal.body}
+        </Modal>
+      )}
+    </div>
+  );
+}
+
+function IdeaDump({ store, setStore }) {
+  const [text, setText] = useState("");
+
+  function addIdea() {
+    const t = text.trim();
+    if (!t) return;
+    const idea = { id: makeId("idea"), text: t, createdAt: Date.now() };
+    setStore((s) => ({ ...s, ideas: [idea, ...(s.ideas || [])] }));
+    setText("");
+  }
+
+  function removeIdea(id) {
+    setStore((s) => ({ ...s, ideas: (s.ideas || []).filter((x) => x.id !== id) }));
+  }
+
+  return (
+    <div style={styles.card}>
+      <div style={styles.cardTitle}>Idea Dump</div>
+      <div style={styles.miniText}>
+        Dump anything here (setups, mistakes, rules). We’ll wire this deeper later.
+      </div>
+
+      <div style={{ marginTop: 12 }}>
+        <textarea
+          style={styles.textarea}
+          placeholder="Write an idea..."
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+        />
+      </div>
+
+      <div style={{ display: "flex", gap: 10, marginTop: 10, alignItems: "center" }}>
+        <button style={styles.btnPrimary} onClick={addIdea}>
+          Add Idea
+        </button>
+        <div style={styles.miniText}>Saved locally in your browser.</div>
+      </div>
+
+      <div style={styles.hr} />
+
+      {(store.ideas || []).length === 0 ? (
+        <div style={styles.miniText}>No ideas yet.</div>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {(store.ideas || []).map((i) => (
+            <div key={i.id} style={styles.ideaCard}>
+              <div style={styles.ideaText}>{i.text}</div>
+              <button style={styles.btnSmallDanger} onClick={() => removeIdea(i.id)}>
+                Delete
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const styles = {
+  page: {
+    minHeight: "100vh",
+    background: "linear-gradient(180deg, #0b0f14 0%, #070a0f 100%)",
+    color: "#e8edf3",
+    fontFamily: "ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial",
+  },
+  topBar: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    padding: "16px 18px",
+    borderBottom: "1px solid rgba(255,255,255,0.06)",
+    position: "sticky",
+    top: 0,
+    background: "rgba(8,10,14,0.85)",
+    backdropFilter: "blur(8px)",
+    zIndex: 10,
+  },
+  brand: { fontSize: 22, fontWeight: 800, letterSpacing: 0.2 },
+  tabs: { display: "flex", gap: 10 },
+  tab: {
+    padding: "8px 12px",
+    borderRadius: 10,
+    border: "1px solid rgba(255,255,255,0.10)",
+    background: "rgba(255,255,255,0.04)",
+    color: "#e8edf3",
+    cursor: "pointer",
+  },
+  tabActive: {
+    padding: "8px 12px",
+    borderRadius: 10,
+    border: "1px solid rgba(255,255,255,0.18)",
+    background: "rgba(255,255,255,0.08)",
+    color: "#ffffff",
+    cursor: "pointer",
+  },
+
+  layout: {
+    display: "grid",
+    gridTemplateColumns: "360px 1fr",
+    gap: 16,
+    padding: 16,
+  },
+  sidebar: { display: "flex", flexDirection: "column", gap: 16 },
+  main: { display: "flex", flexDirection: "column", gap: 16 },
+
+  card: {
+    background: "rgba(255,255,255,0.04)",
+    border: "1px solid rgba(255,255,255,0.08)",
+    borderRadius: 16,
+    padding: 16,
+    boxShadow: "0 16px 40px rgba(0,0,0,0.35)",
+  },
+  cardTitle: { fontSize: 18, fontWeight: 800, marginBottom: 6 },
+  sectionTitle: { fontSize: 14, fontWeight: 800, marginBottom: 8 },
+  miniText: { fontSize: 12, opacity: 0.85, lineHeight: 1.35 },
+  dim: { opacity: 0.75 },
+  hr: { height: 1, background: "rgba(255,255,255,0.08)", margin: "14px 0" },
+  fieldLabel: { fontSize: 12, opacity: 0.85, marginBottom: 6 },
+  monoBig: { fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace", fontSize: 18, fontWeight: 800 },
+  mono: { fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" },
+
+  input: {
+    width: "100%",
+    padding: "10px 10px",
+    borderRadius: 10,
+    border: "1px solid rgba(255,255,255,0.10)",
+    background: "rgba(0,0,0,0.28)",
+    color: "#e8edf3",
+    outline: "none",
+  },
+  textarea: {
+    width: "100%",
+    minHeight: 90,
+    padding: "10px 10px",
+    borderRadius: 10,
+    border: "1px solid rgba(255,255,255,0.10)",
+    background: "rgba(0,0,0,0.28)",
+    color: "#e8edf3",
+    outline: "none",
+    resize: "vertical",
+  },
+
+  rowBetween: { display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12 },
+
+  grid: {
+    display: "grid",
+    gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+    gap: 10,
+    marginTop: 10,
+  },
+
+  btn: {
+    padding: "10px 12px",
+    borderRadius: 10,
+    border: "1px solid rgba(255,255,255,0.10)",
+    background: "rgba(255,255,255,0.06)",
+    color: "#e8edf3",
+    cursor: "pointer",
+  },
+  btnPrimary: {
+    padding: "10px 12px",
+    borderRadius: 10,
+    border: "1px solid rgba(82, 164, 255, 0.35)",
+    background: "rgba(82, 164, 255, 0.16)",
+    color: "#e8edf3",
+    cursor: "pointer",
+    fontWeight: 800,
+  },
+  btnDanger: {
+    padding: "10px 12px",
+    borderRadius: 10,
+    border: "1px solid rgba(255, 99, 99, 0.35)",
+    background: "rgba(255, 99, 99, 0.14)",
+    color: "#ffd7d7",
+    cursor: "pointer",
+    fontWeight: 800,
+  },
+  btnSmall: {
+    padding: "6px 10px",
+    borderRadius: 10,
+    border: "1px solid rgba(255,255,255,0.10)",
+    background: "rgba(255,255,255,0.06)",
+    color: "#e8edf3",
+    cursor: "pointer",
+    fontSize: 12,
+  },
+  btnSmallDanger: {
+    padding: "6px 10px",
+    borderRadius: 10,
+    border: "1px solid rgba(255, 99, 99, 0.28)",
+    background: "rgba(255, 99, 99, 0.12)",
+    color: "#ffd7d7",
+    cursor: "pointer",
+    fontSize: 12,
+  },
+  btnDisabled: {
+    padding: "6px 10px",
+    borderRadius: 10,
+    border: "1px solid rgba(255,255,255,0.08)",
+    background: "rgba(255,255,255,0.04)",
+    color: "rgba(232,237,243,0.50)",
+    cursor: "not-allowed",
+    fontSize: 12,
+  },
+
+  badgeOk: {
+    padding: "6px 10px",
+    borderRadius: 999,
+    border: "1px solid rgba(106, 227, 158, 0.25)",
+    background: "rgba(106, 227, 158, 0.10)",
+    fontSize: 12,
+    fontWeight: 800,
+  },
+  badgeOpen: {
+    padding: "6px 10px",
+    borderRadius: 999,
+    border: "1px solid rgba(82, 164, 255, 0.25)",
+    background: "rgba(82, 164, 255, 0.10)",
+    fontSize: 12,
+    fontWeight: 800,
+  },
+  badgeClosed: {
+    padding: "6px 10px",
+    borderRadius: 999,
+    border: "1px solid rgba(255, 206, 87, 0.25)",
+    background: "rgba(255, 206, 87, 0.10)",
+    fontSize: 12,
+    fontWeight: 800,
+  },
+  badgePending: {
+    padding: "6px 10px",
+    borderRadius: 999,
+    border: "1px solid rgba(255,255,255,0.12)",
+    background: "rgba(255,255,255,0.06)",
+    fontSize: 12,
+    fontWeight: 800,
+  },
+  badgeLocked: {
+    padding: "6px 10px",
+    borderRadius: 999,
+    border: "1px solid rgba(255,255,255,0.18)",
+    background: "rgba(0,0,0,0.35)",
+    fontSize: 12,
+    fontWeight: 900,
+  },
+
+  tradeCard: {
+    border: "1px solid rgba(255,255,255,0.08)",
+    background: "rgba(0,0,0,0.22)",
+    borderRadius: 14,
+    padding: 12,
+  },
+  tradeTitle: { fontSize: 14, fontWeight: 900 },
+  tradeNotes: { marginTop: 8, fontSize: 12, opacity: 0.9, whiteSpace: "pre-wrap" },
+
+  historyBlock: { marginTop: 14 },
+  historyMonth: { fontSize: 14, fontWeight: 900, marginBottom: 10 },
+  historyWeek: {
+    border: "1px solid rgba(255,255,255,0.08)",
+    background: "rgba(0,0,0,0.18)",
+    borderRadius: 14,
+    padding: 12,
+    marginBottom: 12,
+  },
+  historyWeekLabel: { fontSize: 12, opacity: 0.9 },
+  historyDay: {
+    border: "1px solid rgba(255,255,255,0.08)",
+    background: "rgba(0,0,0,0.22)",
+    borderRadius: 14,
+    padding: 12,
+  },
+
+  ideaCard: {
+    border: "1px solid rgba(255,255,255,0.08)",
+    background: "rgba(0,0,0,0.22)",
+    borderRadius: 14,
+    padding: 12,
+    display: "flex",
+    justifyContent: "space-between",
+    gap: 10,
+    alignItems: "flex-start",
+  },
+  ideaText: { fontSize: 13, opacity: 0.95, whiteSpace: "pre-wrap", flex: 1 },
+
+  callout: {
+    marginTop: 12,
+    border: "1px solid rgba(255, 99, 99, 0.22)",
+    background: "rgba(255, 99, 99, 0.08)",
+    borderRadius: 12,
+    padding: 12,
+  },
+  calloutTitle: { fontWeight: 900, marginBottom: 6, color: "#ffd7d7" },
+  calloutText: { fontSize: 12, opacity: 0.9 },
+
+  modalBackdrop: {
+    position: "fixed",
+    inset: 0,
+    background: "rgba(0,0,0,0.55)",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 16,
+    zIndex: 999,
+  },
+  modal: {
+    width: "min(720px, 96vw)",
+    borderRadius: 16,
+    border: "1px solid rgba(255,255,255,0.10)",
+    background: "rgba(10,12,16,0.96)",
+    boxShadow: "0 24px 70px rgba(0,0,0,0.6)",
+    overflow: "hidden",
+  },
+  modalHeader: {
+    padding: "12px 14px",
+    borderBottom: "1px solid rgba(255,255,255,0.08)",
+  },
+  modalTitle: { fontWeight: 900, fontSize: 14 },
+  modalBody: { padding: 14 },
+  modalActions: {
+    padding: 14,
+    borderTop: "1px solid rgba(255,255,255,0.08)",
+    display: "flex",
+    gap: 10,
+    justifyContent: "flex-end",
+    flexWrap: "wrap",
+  },
+};
